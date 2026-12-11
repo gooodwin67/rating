@@ -15,9 +15,11 @@ import {
 } from '../game/guess-service';
 import {
   loadGameState,
-  normalizeGameState,
   saveGameState,
 } from './storage';
+import {
+  awaitCloudStartup, clearCloudBaseline, hasLocalProgress, loadCloudBaseline, mergeProgressStates,
+} from './cloud-progress';
 import { t } from '../utils/i18n';
 import { resolveAssetPath } from '../utils/asset-path';
 import { METRIKA_GOALS, reachMetrikaGoal } from '../utils/metrics';
@@ -46,119 +48,6 @@ const CLOUD_PROGRESS_KEY = 'ratingGameStateV1';
 const CLOUD_SAVE_DELAY_MS = 2200;
 const CLOUD_SAVE_MAX_BYTES = 190000;
 const CLOUD_HISTORY_LIMIT = 600;
-
-function mergeHistory(localHistory = [], cloudHistory = []) {
-  const entries = new Map();
-  [...cloudHistory, ...localHistory].forEach((entry) => {
-    if (!entry?.id) return;
-    const current = entries.get(entry.id);
-    if (!current || Number(entry.playedAt) >= Number(current.playedAt)) {
-      entries.set(entry.id, entry);
-    }
-  });
-  return [...entries.values()].sort(
-    (left, right) => Number(left.playedAt) - Number(right.playedAt),
-  );
-}
-
-function mergeItemRatings(localRatings = {}, cloudRatings = {}) {
-  const merged = { ...cloudRatings };
-  Object.entries(localRatings).forEach(([categoryId, categoryRatings]) => {
-    const mergedCategory = { ...(merged[categoryId] ?? {}) };
-    Object.entries(categoryRatings ?? {}).forEach(([itemId, rating]) => {
-      const cloudRating = mergedCategory[itemId];
-      if (!cloudRating || Number(rating?.updatedAt) >= Number(cloudRating?.updatedAt)) {
-        mergedCategory[itemId] = rating;
-      }
-    });
-    merged[categoryId] = mergedCategory;
-  });
-  return merged;
-}
-
-function mergeProgressStates(localRaw, cloudRaw) {
-  const local = normalizeGameState(localRaw);
-  const cloud = normalizeGameState(cloudRaw);
-  const localUpdatedAt = Number(local.player?.updatedAt) || 0;
-  const cloudUpdatedAt = Number(cloud.player?.updatedAt) || 0;
-  const latest = cloudUpdatedAt > localUpdatedAt ? cloud : local;
-  const merged = normalizeGameState(latest);
-
-  const numericPlayerFields = [
-    'stars',
-    'guessScore',
-    'bestStreak',
-    'correctGuesses',
-    'totalGuesses',
-    'sessionsCompleted',
-  ];
-  merged.player = { ...latest.player };
-  numericPlayerFields.forEach((field) => {
-    merged.player[field] = Math.max(
-      Number(local.player?.[field]) || 0,
-      Number(cloud.player?.[field]) || 0,
-    );
-  });
-  merged.player.createdAt = Math.min(
-    Number(local.player?.createdAt) || Date.now(),
-    Number(cloud.player?.createdAt) || Date.now(),
-  );
-  merged.player.updatedAt = Math.max(localUpdatedAt, cloudUpdatedAt);
-
-  const categoryIds = new Set([
-    ...Object.keys(local.categoryProgress ?? {}),
-    ...Object.keys(cloud.categoryProgress ?? {}),
-  ]);
-  merged.categoryProgress = {};
-  categoryIds.forEach((categoryId) => {
-    const localProgress = local.categoryProgress?.[categoryId] ?? {};
-    const cloudProgress = cloud.categoryProgress?.[categoryId] ?? {};
-    const newest = Number(cloudProgress.lastPlayedAt) > Number(localProgress.lastPlayedAt)
-      ? cloudProgress
-      : localProgress;
-    merged.categoryProgress[categoryId] = {
-      ...newest,
-      completedRounds: Math.max(
-        Number(localProgress.completedRounds) || 0,
-        Number(cloudProgress.completedRounds) || 0,
-      ),
-      guessModeUnlocked: Boolean(
-        localProgress.guessModeUnlocked || cloudProgress.guessModeUnlocked,
-      ),
-      lastPlayedAt: Math.max(
-        Number(localProgress.lastPlayedAt) || 0,
-        Number(cloudProgress.lastPlayedAt) || 0,
-      ),
-    };
-  });
-
-  merged.categoryStatisticsPurchases = {
-    ...(cloud.categoryStatisticsPurchases ?? {}),
-    ...(local.categoryStatisticsPurchases ?? {}),
-  };
-  merged.itemRatings = mergeItemRatings(local.itemRatings, cloud.itemRatings);
-  merged.matchHistory = mergeHistory(local.matchHistory, cloud.matchHistory);
-  merged.guessHistory = mergeHistory(local.guessHistory, cloud.guessHistory);
-  merged.pendingVoteBatches = local.pendingVoteBatches;
-  merged.worldStats = local.worldStats;
-  merged.tutorial = {
-    ...latest.tutorial,
-    completed: Boolean(local.tutorial?.completed || cloud.tutorial?.completed),
-    choiceCompleted: Boolean(
-      local.tutorial?.choiceCompleted || cloud.tutorial?.choiceCompleted,
-    ),
-    completedAt: local.tutorial?.completedAt || cloud.tutorial?.completedAt || null,
-  };
-  merged.analytics = {
-    ...latest.analytics,
-    completedGuessCategoryIds: [...new Set([
-      ...(local.analytics?.completedGuessCategoryIds ?? []),
-      ...(cloud.analytics?.completedGuessCategoryIds ?? []),
-    ])],
-  };
-
-  return normalizeGameState(merged);
-}
 
 function getInitials(title = '') {
   const parts = title.trim().split(/\s+/).filter(Boolean);
@@ -258,6 +147,10 @@ export class AppController {
     this.cloudSaveTimer = null;
     this.cloudSaveChain = Promise.resolve();
     this.cloudProgressAvailable = false;
+    this.cloudRestoreEpoch = 0;
+    this.cloudRestoreRequest = null;
+    this.cloudRetryAt = 0;
+    this.pendingCloudRestore = null;
     this.categoriesRenderSignature = null;
     this.categoryStatisticsProduct = {
       priceValue: '100',
@@ -390,7 +283,10 @@ export class AppController {
   }
 
   async init() {
-    await this.restoreCloudProgress();
+    const localProgress = hasLocalProgress(this.state);
+    const restore = this.restoreCloudProgress();
+    if (!localProgress) await awaitCloudStartup(restore);
+    this.applyPendingCloudProgress();
     this.renderCategories();
     this.renderGuessCategories();
     this.renderGuessPlayerStats();
@@ -414,24 +310,75 @@ export class AppController {
     });
   }
 
-  async restoreCloudProgress() {
+  restoreCloudProgress() {
     const sdkManager = this.gameContext.sdkManager;
-    if (!sdkManager?.ysdk) return false;
+    if (!sdkManager?.ysdk) return Promise.resolve(false);
+    if (this.cloudRestoreRequest) return this.cloudRestoreRequest;
 
-    try {
-      const cloudData = await sdkManager.getPlayerData([CLOUD_PROGRESS_KEY]);
-      const cloudState = cloudData?.[CLOUD_PROGRESS_KEY];
-      if (cloudState && typeof cloudState === 'object') {
-        this.state = saveGameState(mergeProgressStates(this.state, cloudState));
-        this.lastKnownRankLevel = getPlayerRank(getPlayerStars(this.state.player)).level;
+    const epoch = this.cloudRestoreEpoch;
+    const baseline = loadCloudBaseline(this.state);
+    const request = Promise.resolve()
+      .then(() => sdkManager.getPlayerData([CLOUD_PROGRESS_KEY]))
+      .then((data) => {
+        if (epoch !== this.cloudRestoreEpoch) return false;
+        // null can mean getData was unavailable, not that the cloud is empty.
+        if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+        const cloud = data[CLOUD_PROGRESS_KEY];
+        if (cloud != null && (typeof cloud !== 'object' || Array.isArray(cloud))) return false;
+        this.pendingCloudRestore = { baseline, cloud: cloud ?? null };
+        if (['main_screen', 'categories_screen'].includes(this.ui.currentScreen)) {
+          this.applyPendingCloudProgress();
+        }
+        // While a round is active, wait for the next menu. Until merged,
+        // never send an unhydrated profile to the cloud.
+        return true;
+      })
+      .catch((error) => {
+        console.warn('Cloud progress is unavailable; using local progress', error);
+        return false;
+      })
+      .finally(() => {
+        if (this.cloudRestoreRequest === request) {
+          this.cloudRestoreRequest = null;
+          this.cloudRetryAt = Date.now() + 10000;
+        }
+      });
+    this.cloudRestoreRequest = request;
+    return request;
+  }
+
+  applyPendingCloudProgress() {
+    const pending = this.pendingCloudRestore;
+    if (!pending) return false;
+    const localPlayerId = this.state.player.id;
+    if (pending.cloud) {
+      const merged = mergeProgressStates(this.state, pending.cloud, pending.baseline, getItemEloRating);
+      try {
+        this.state = saveGameState(merged);
+      } catch (error) {
+        this.state = merged;
+        console.warn('Merged progress is available only in memory', error);
       }
+      this.lastKnownRankLevel = getPlayerRank(getPlayerStars(this.state.player)).level;
+      this.categoriesRenderSignature = null;
+      this.renderGuessCategories();
+      this.renderGuessPlayerStats();
+      if (['main_screen', 'categories_screen'].includes(this.ui.currentScreen)) {
+        this.renderCategories();
+        this.renderPlayerHud();
+      }
+    }
+    clearCloudBaseline(localPlayerId);
+    this.pendingCloudRestore = null;
+    this.cloudProgressAvailable = true;
+    if (hasLocalProgress(this.state)) this.scheduleCloudProgressSave();
+    return true;
+  }
 
-      this.cloudProgressAvailable = true;
-      this.scheduleCloudProgressSave();
-      return true;
-    } catch (error) {
-      console.warn('Cloud progress is unavailable; using local progress', error);
-      return false;
+  retryCloudProgressAtMenu() {
+    if (!this.cloudProgressAvailable && !this.cloudRestoreRequest && !this.pendingCloudRestore
+      && !this.yandexAuth.pending && Date.now() >= this.cloudRetryAt) {
+      void this.restoreCloudProgress();
     }
   }
 
@@ -452,8 +399,8 @@ export class AppController {
     let serialized = JSON.stringify(snapshot);
     while (new Blob([serialized]).size > CLOUD_SAVE_MAX_BYTES
       && (snapshot.matchHistory.length || snapshot.guessHistory.length)) {
-      snapshot.matchHistory = snapshot.matchHistory.slice(-Math.floor(snapshot.matchHistory.length / 2));
-      snapshot.guessHistory = snapshot.guessHistory.slice(-Math.floor(snapshot.guessHistory.length / 2));
+      snapshot.matchHistory = snapshot.matchHistory.slice(Math.ceil(snapshot.matchHistory.length / 2));
+      snapshot.guessHistory = snapshot.guessHistory.slice(Math.ceil(snapshot.guessHistory.length / 2));
       serialized = JSON.stringify(snapshot);
     }
 
@@ -478,13 +425,14 @@ export class AppController {
     if (!this.cloudProgressAvailable) return Promise.resolve(false);
     window.clearTimeout(this.cloudSaveTimer);
     const snapshot = this.createCloudProgressSnapshot();
+    const epoch = this.cloudRestoreEpoch;
 
     this.cloudSaveChain = this.cloudSaveChain
       .catch(() => false)
-      .then(() => this.gameContext.sdkManager.setPlayerData(
-        { [CLOUD_PROGRESS_KEY]: snapshot },
-        { flush },
-      ))
+      .then(() => {
+        if (!this.cloudProgressAvailable || epoch !== this.cloudRestoreEpoch) return false;
+        return this.gameContext.sdkManager.setPlayerData({ [CLOUD_PROGRESS_KEY]: snapshot }, { flush });
+      })
       .catch((error) => {
         console.warn('Cloud progress save failed; local progress is preserved', error);
         return false;
@@ -585,9 +533,14 @@ export class AppController {
     try {
       window.clearTimeout(this.cloudSaveTimer);
       this.cloudProgressAvailable = false;
+      this.cloudRestoreEpoch += 1;
+      this.cloudRestoreRequest = null;
+      this.pendingCloudRestore = null;
+      if (cloudProgressWasAvailable) clearCloudBaseline(this.state.player.id);
       await this.gameContext.sdkManager.authorizePlayer();
-      await this.restoreCloudProgress();
-      await this.refreshYandexAuthorization({ force: true });
+      const restore = this.restoreCloudProgress();
+      await awaitCloudStartup(restore);
+      await this.refreshYandexAuthorization();
       this.categoriesRenderSignature = null;
       this.renderCategories();
       this.renderGuessCategories();
@@ -596,8 +549,9 @@ export class AppController {
       await this.refreshLeaderboard({ submitScore: true });
     } catch (error) {
       console.info('Yandex authorization was not completed', error);
-      this.cloudProgressAvailable = cloudProgressWasAvailable;
-      this.scheduleCloudProgressSave();
+      // A failure may happen after the platform switched accounts. Read
+      // again instead of allowing an old guest snapshot to be written.
+      void this.restoreCloudProgress();
       this.yandexAuth.pending = false;
       this.yandexAuth.isAuthorized = false;
       this.renderLeaderboardAuthorization();
@@ -739,14 +693,18 @@ export class AppController {
   }
 
   showMainMenu() {
+    this.applyPendingCloudProgress();
     this.renderPlayerHud('collection');
     this.ui.show('main_screen');
+    this.retryCloudProgressAtMenu();
   }
 
   showCategories() {
+    this.applyPendingCloudProgress();
     this.renderCategories();
     this.renderPlayerHud('collection');
     this.ui.show('categories_screen');
+    this.retryCloudProgressAtMenu();
   }
 
   showGuessCategories() {
@@ -2253,10 +2211,8 @@ export class AppController {
     this.guessHintPending = false;
     document.getElementById('guess_screen')?.classList.remove('is-tutorial');
     this.showTutorialUnlockedNotice = true;
-    this.renderCategories();
     this.renderGuessCategories();
-    this.renderPlayerHud('collection');
-    this.ui.show('categories_screen');
+    this.showCategories();
     this.gameContext.audioClass.playEffect(GAME_SOUNDS.SESSION_COMPLETE);
     this.gameContext.emotionsClass.react('category_complete', { categoryId: TUTORIAL_CATEGORY_ID });
   }

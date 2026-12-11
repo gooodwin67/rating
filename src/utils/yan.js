@@ -5,6 +5,8 @@ export class SdkManager {
         this.ysdk = null;
         this.payments = null;
         this.player = null;
+        this.playerRequest = null;
+        this.playerRequestEpoch = 0;
         this.gameplayActive = false;
         this.gameplayRequested = false;
         this.platformPaused = false;
@@ -184,10 +186,25 @@ export class SdkManager {
 
     async getPlayer({ force = false } = {}) {
         if (!this.ysdk) return null;
-        if (!this.player || force) {
-            this.player = await this.ysdk.getPlayer();
+        if (!force) {
+            if (this.playerRequest) return this.playerRequest;
+            if (this.player) return this.player;
+        } else {
+            this.player = null;
         }
-        return this.player;
+        const epoch = ++this.playerRequestEpoch;
+        const request = Promise.resolve()
+            .then(() => this.ysdk.getPlayer())
+            .then(player => {
+                // A background guest read can finish after sign-in.
+                if (epoch === this.playerRequestEpoch) this.player = player;
+                return player;
+            })
+            .finally(() => {
+                if (this.playerRequest === request) this.playerRequest = null;
+            });
+        this.playerRequest = request;
+        return request;
     }
 
     async getPlayerData(keys) {
