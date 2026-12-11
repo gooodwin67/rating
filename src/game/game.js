@@ -66,6 +66,7 @@ export class GameClass {
     this._layoutProjection = new THREE.Vector3();
     this._layoutBox = new THREE.Box3();
     this._layoutMatrix = new THREE.Matrix4();
+    this._stageProjection = new THREE.Matrix4();
     this.canvas = gameContext.renderer.domElement;
     this.canvas.classList.add('character-canvas');
     this.fitQueued = false;
@@ -187,8 +188,10 @@ export class GameClass {
     const menuCamera = (() => {
       if (isNarrow) {
         return {
-          cameraPosition: new THREE.Vector3(0.943, -6.359, 17.031),
-          target: new THREE.Vector3(0, -1.08, 0),
+          // A slight view down onto the platform exposes its top instead of
+          // making the podium read as an object flying above the floor.
+          cameraPosition: new THREE.Vector3(0.70, 0.65, 17.031),
+          target: new THREE.Vector3(0, -1.70, 0),
         };
       }
 
@@ -491,23 +494,44 @@ export class GameClass {
     const bounds = { top: Infinity, left: Infinity, bottom: -Infinity, right: -Infinity };
     this.camera.updateProjectionMatrix();
     this.camera.updateMatrixWorld();
-    const objects = [this.podium, ...this.characters.map(character => character.characterGroup)];
+    const mobilePortrait = width <= 640 && width < height;
+    const includeProjection = point => {
+      const x = (1 + point.x) * width * 0.5;
+      const y = (1 - point.y) * height * 0.5;
+      bounds.top = Math.min(bounds.top, y);
+      bounds.bottom = Math.max(bounds.bottom, y);
+      bounds.left = Math.min(bounds.left, x);
+      bounds.right = Math.max(bounds.right, x);
+    };
+
+    // The projected corners of a box greatly overestimate the width of
+    // this round platform at the near edge of a portrait camera.
+    if (mobilePortrait) {
+      this.podium.updateWorldMatrix(true, true);
+      for (const mesh of this.podium.children) {
+        const points = mesh.geometry?.getAttribute('position');
+        if (!mesh.visible || !points || mesh === this.podiumParts.shadow) continue;
+        this._stageProjection.multiplyMatrices(this.camera.matrixWorldInverse, mesh.matrixWorld)
+          .premultiply(this.camera.projectionMatrix);
+        for (let i = 0; i < points.count; i += 1) {
+          includeProjection(this._layoutProjection.fromBufferAttribute(points, i)
+            .applyMatrix4(this._stageProjection));
+        }
+      }
+    }
+
+    const objects = this.characters.map(character => character.characterGroup);
+    if (!mobilePortrait) objects.push(this.podium);
     for (const object of objects) {
       if (!object?.visible) continue;
       const { min, max } = this._layoutBox.setFromObject(object);
       if (this._layoutBox.isEmpty()) continue;
       for (const px of [min.x, max.x]) for (const py of [min.y, max.y]) for (const pz of [min.z, max.z]) {
-        const point = this._layoutProjection.set(px, py, pz).project(this.camera);
-        const x = (1 + point.x) * width * 0.5;
-        const y = (1 - point.y) * height * 0.5;
-        bounds.top = Math.min(bounds.top, y);
-        bounds.bottom = Math.max(bounds.bottom, y);
-        bounds.left = Math.min(bounds.left, x);
-        bounds.right = Math.max(bounds.right, x);
+        includeProjection(this._layoutProjection.set(px, py, pz).project(this.camera));
       }
     }
 
-    const fit = fitDecoration({ width, height }, available, bounds);
+    const fit = fitDecoration({ width, height }, available, bounds, { bottomAlign: mobilePortrait });
     if (!fit) {
       hide();
       return;

@@ -34,3 +34,14 @@ test('with abundant room the original scale and placement are retained', () => {
   assert.equal(fit.x, 0);
   assert.equal(fit.y, 0);
 });
+
+test('portrait podium is centered and sits close to the bottom of the safe area', () => {
+  const size = { width: 334, height: 708 };
+  const rect = { left: 8, right: 326, top: 420, bottom: 650 };
+  const original = { left: 44, right: 290, top: 402, bottom: 521 };
+  const result = fitDecoration(size, rect, original, { bottomAlign: true });
+  assert.ok(result.scale > 1);
+  assert.ok(original.top * result.scale + result.y >= rect.top);
+  assert.equal(original.bottom * result.scale + result.y, rect.bottom - 3);
+  assert.ok(Math.abs((original.left + original.right) / 2 * result.scale + result.x - size.width / 2) < 0.001);
+});
