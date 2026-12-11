@@ -6859,3 +6859,61 @@ html[lang="ru"] .main_screen .logo-duck {
         animation: none;
     }
 }
+
+/* Canvas characters are fitted to the area left by the active HTML screen.
+   Keep the interface above that layer, including during screen fades. */
+.screen {
+    z-index: 2;
+}
+
+.character-canvas {
+    visibility: hidden;
+}
+
+.character-canvas[data-scene-stage="visible"] {
+    visibility: visible;
+}
+
+/* Center a card only when it fits. On short viewports start at the top
+   and allow scrolling to the last action instead of clipping the first. */
+.screen:is(.session_complete_screen, .settings_screen) {
+    align-items: flex-start;
+    align-items: safe center;
+}
+
+.screen > :is(.menu-shell, .panel-shell) {
+    flex-shrink: 0;
+}
+
+/* These are viewport gutters, not scroll padding: a card remains below
+   the fixed player HUD and above Settings even while it scrolls. */
+@media (max-width: 640px), (max-height: 640px) {
+    .screen:not(.loader_screen) {
+        --hud-room: max(54px, calc(var(--safe-top) + 52px));
+        --controls-room: max(53px, calc(var(--safe-bottom) + 51px));
+        top: var(--hud-room);
+        height: calc(var(--vh, 1vh) * 100 - var(--hud-room) - var(--controls-room));
+        padding-block: 10px 12px;
+        scroll-padding-block: 10px 12px;
+        overflow-y: auto;
+    }
+}
+
+@media (min-width: 641px) and (max-height: 640px) {
+    .screen:not(.loader_screen) {
+        --hud-room: max(66px, calc(var(--safe-top) + 62px));
+        --controls-room: max(60px, calc(var(--safe-bottom) + 58px));
+    }
+}
+
+@media (max-width: 640px) {
+    .main_screen .leaderboard-login-button {
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+
+    html[lang="ru"] .main_screen .logo-duck,
+    html[lang="en"] .main_screen .logo-duck {
+        font-size: clamp(1.85rem, 11vw, 3.85rem);
+    }
+}

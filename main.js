@@ -468,7 +468,7 @@ function initPodiumDebugGui() {
 
   const state = game.podiumSettings;
   const apply = () => {
-    game.applySceneLayout(game.currentSceneMode);
+    game.applySceneLayout(game.currentScreenId);
   };
   const controlsState = {
     orbitEnabled: gameContext.initClass.controls.enabled,
@@ -658,10 +658,9 @@ function render() {
     gameContext.initClass.updateOrbitDebugHud();
   }
 
-  const skipMobileCategoryRender = gameContext.ui?.currentScreen === 'categories_screen'
-    && MOBILE_CATEGORY_MEDIA.matches;
+  const showDecoration = gameContext.gameClass?.stageRect;
 
-  if (!skipMobileCategoryRender && gameContext.renderer && gameContext.scene && gameContext.camera) {
+  if (showDecoration && gameContext.renderer && gameContext.scene && gameContext.camera) {
     gameContext.renderer.render(gameContext.scene, gameContext.camera);
   }
 }

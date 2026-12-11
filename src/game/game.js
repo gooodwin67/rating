@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { fitDecoration } from "./decoration-layout.js";
 
 const CHARACTER_GROUND_OFFSET_Y = 2.3;
 
@@ -63,6 +64,30 @@ export class GameClass {
     this._focusCharacterProjection = new THREE.Vector3();
     this._focusFlyProjection = new THREE.Vector3();
     this._layoutProjection = new THREE.Vector3();
+    this._layoutBox = new THREE.Box3();
+    this._layoutMatrix = new THREE.Matrix4();
+    this.canvas = gameContext.renderer.domElement;
+    this.canvas.classList.add('character-canvas');
+    this.fitQueued = false;
+    this.stageRect = null;
+    this.canvasDisplaySize = { width: 1, height: 1 };
+    this.observedScreen = null;
+    this.queueDecorationFit = () => {
+      if (this.fitQueued) return;
+      this.fitQueued = true;
+      requestAnimationFrame(() => {
+        this.fitQueued = false;
+        this.fitDecorationToScreen();
+      });
+    };
+    this.resizeObserver = typeof ResizeObserver === 'function'
+      ? new ResizeObserver(this.queueDecorationFit)
+      : null;
+    document.addEventListener('scroll', this.queueDecorationFit, { capture: true, passive: true });
+    window.visualViewport?.addEventListener('resize', this.queueDecorationFit, { passive: true });
+    window.visualViewport?.addEventListener('scroll', this.queueDecorationFit, { passive: true });
+    window.addEventListener('locale-changed', this.queueDecorationFit);
+    document.fonts?.ready?.then(this.queueDecorationFit);
     this.currentSceneMode = 'menu';
     this.currentScreenId = 'main_screen';
     this.applySceneLayout = this.applySceneLayout.bind(this);
@@ -154,8 +179,8 @@ export class GameClass {
   }
 
   getSceneLayout(screenId) {
-    const width = window.innerWidth || 1;
-    const height = window.innerHeight || 1;
+    const width = this.canvas.offsetWidth || window.innerWidth || 1;
+    const height = this.canvas.offsetHeight || window.innerHeight || 1;
     const aspect = width / height;
     const isNarrow = aspect < 1;
     const isShort = height < 720;
@@ -272,24 +297,21 @@ export class GameClass {
       controls.update();
     }
 
-    const isNarrowViewport = window.innerWidth < window.innerHeight;
-    const isPhoneViewport = Math.min(window.innerWidth, window.innerHeight) <= 640;
+    const width = this.canvas.offsetWidth || window.innerWidth;
+    const height = this.canvas.offsetHeight || window.innerHeight;
+    const isPhoneViewport = Math.min(width, height) <= 640;
     const isPhoneGameplayScreen = isPhoneViewport
       && (screenId === 'choice' || screenId === 'choice_screen' || screenId === 'guess_screen');
     const isPhoneMainScreen = isPhoneViewport && screenId === 'main_screen';
     const isCompactDesktopMainScreen = !isPhoneViewport
-      && window.innerWidth >= 901
-      && window.innerHeight <= 1080
+      && width >= 901
+      && height <= 1080
       && screenId === 'main_screen';
-    const clearanceScreenId = isNarrowViewport || screenId === 'settings_screen'
-      ? 'main_screen'
-      : null;
-    const sceneOffsetY = this.getSceneClearanceOffset(layout, clearanceScreenId);
     const mobileSceneLiftY = isPhoneGameplayScreen || isPhoneMainScreen ? 1.85 : 0;
     const desktopMainSceneLiftY = isCompactDesktopMainScreen ? 0.42 : 0;
     const sceneLiftY = mobileSceneLiftY + desktopMainSceneLiftY;
     const groundPosition = layout.groundPosition.clone();
-    groundPosition.y += sceneOffsetY + sceneLiftY;
+    groundPosition.y += sceneLiftY;
 
     if (this.ground) {
       this.ground.visible = layout.mode === 'background' && charactersVisible;
@@ -309,7 +331,7 @@ export class GameClass {
     }
 
     const center = (this.characters.length - 1) / 2;
-    const characterY = this.getCharacterBaseY(layout, sceneOffsetY + sceneLiftY);
+    const characterY = groundPosition.y + CHARACTER_GROUND_OFFSET_Y;
     this.characters.forEach((character, index) => {
       if (!character.characterGroup) return;
 
@@ -325,6 +347,8 @@ export class GameClass {
         && (!isPhoneViewport || !isMobileMenuFly || screenId === 'main_screen');
       character.setLayout(layout, characterY, flyingCharacterVisible);
     });
+
+    this.fitDecorationToScreen();
   }
 
   createPodiumLayerGeometry(rounding = 0) {
@@ -425,61 +449,95 @@ export class GameClass {
     });
   }
 
-  getActiveUiBottom(screenId = null) {
-    const screen = screenId
-      ? document.getElementById(screenId)
-      : document.querySelector('.screen.active');
-    if (!screen) return 0;
-
-    const shell = screen.querySelector('.menu-shell, .panel-shell');
-    if (!shell) return 0;
-
-    return shell.getBoundingClientRect().bottom;
-  }
-
-  getCharacterBaseY(layout, offsetY = 0) {
-    return layout.groundPosition.y + offsetY + CHARACTER_GROUND_OFFSET_Y;
-  }
-
-  getTallestCharacterTopY(baseCharacterY) {
-    if (!this.characters.length) return baseCharacterY;
-
-    return this.characters.reduce((maxTop, character) => {
-      const bodyHeight = character.heightBody ?? 4.2;
-      const scaleY = character.savedScaleY ?? 1;
-      const bodyTop = bodyHeight * scaleY - 2.2;
-      return Math.max(maxTop, baseCharacterY + bodyTop);
-    }, baseCharacterY);
-  }
-
-  projectWorldYToScreen(worldY, worldZ) {
-    if (!this.camera) return window.innerHeight;
-
-    this.camera.updateMatrixWorld();
-    this._layoutProjection.set(0, worldY, worldZ).project(this.camera);
-    return (1 - this._layoutProjection.y) * 0.5 * window.innerHeight;
-  }
-
-  getSceneClearanceOffset(layout, screenId = null) {
-    const uiBottom = this.getActiveUiBottom(screenId);
-    if (!uiBottom || !this.camera) return 0;
-
-    const isMenu = layout.mode === 'menu';
-    const minGap = isMenu
-      ? (window.innerHeight < 720 ? 18 : 34)
-      : (window.innerHeight < 720 ? 28 : 44);
-    const requiredTop = uiBottom + minGap;
-    let offsetY = 0;
-
-    for (let i = 0; i < 80; i += 1) {
-      const characterTopY = this.getTallestCharacterTopY(this.getCharacterBaseY(layout, offsetY));
-      const projectedTop = this.projectWorldYToScreen(characterTopY, layout.characterZ);
-
-      if (projectedTop >= requiredTop) break;
-      offsetY -= 0.08;
+  fitDecorationToScreen() {
+    const screen = document.getElementById(this.currentScreenId);
+    const shell = screen?.querySelector('.menu-shell, .panel-shell');
+    const controls = document.querySelector('.global-controls');
+    if (screen !== this.observedScreen) {
+      this.resizeObserver?.disconnect();
+      if (screen) this.resizeObserver?.observe(screen);
+      if (shell) this.resizeObserver?.observe(shell);
+      if (controls) this.resizeObserver?.observe(controls);
+      this.observedScreen = screen;
     }
 
-    return offsetY;
+    const canvas = this.canvas;
+    const width = canvas.offsetWidth;
+    const height = canvas.offsetHeight;
+    const hide = () => {
+      this.stageRect = null;
+      canvas.dataset.sceneStage = 'hidden';
+    };
+
+    if (!screen?.classList.contains('active') || !shell || !width || !height || !this.podium?.visible) {
+      hide();
+      return;
+    }
+
+    // Use this screen's live card, including a late leaderboard login row
+    // and text wrapping. Banner/browser chrome shorten the iframe/viewport.
+    const bottom = controls?.getBoundingClientRect();
+    const available = {
+      left: 8,
+      right: width - 8,
+      top: Math.max(0, Math.ceil(shell.getBoundingClientRect().bottom + 8)),
+      bottom: width <= 900 && bottom?.height ? Math.floor(bottom.top - 6) : height,
+    };
+    if (available.bottom - available.top < 82) {
+      hide();
+      return;
+    }
+
+    const bounds = { top: Infinity, left: Infinity, bottom: -Infinity, right: -Infinity };
+    this.camera.updateProjectionMatrix();
+    this.camera.updateMatrixWorld();
+    const objects = [this.podium, ...this.characters.map(character => character.characterGroup)];
+    for (const object of objects) {
+      if (!object?.visible) continue;
+      const { min, max } = this._layoutBox.setFromObject(object);
+      if (this._layoutBox.isEmpty()) continue;
+      for (const px of [min.x, max.x]) for (const py of [min.y, max.y]) for (const pz of [min.z, max.z]) {
+        const point = this._layoutProjection.set(px, py, pz).project(this.camera);
+        const x = (1 + point.x) * width * 0.5;
+        const y = (1 - point.y) * height * 0.5;
+        bounds.top = Math.min(bounds.top, y);
+        bounds.bottom = Math.max(bounds.bottom, y);
+        bounds.left = Math.min(bounds.left, x);
+        bounds.right = Math.max(bounds.right, x);
+      }
+    }
+
+    const fit = fitDecoration({ width, height }, available, bounds);
+    if (!fit) {
+      hide();
+      return;
+    }
+
+    this.stageRect = available;
+    this.canvasDisplaySize.width = width;
+    this.canvasDisplaySize.height = height;
+    this._layoutMatrix.set(
+      fit.scale, 0, 0, fit.ndcX,
+      0, fit.scale, 0, fit.ndcY,
+      0, 0, 1, 0,
+      0, 0, 0, 1,
+    );
+    this.camera.projectionMatrix.premultiply(this._layoutMatrix);
+    this.camera.projectionMatrixInverse.copy(this.camera.projectionMatrix).invert();
+    // A hard mask also protects the controls from flying animations which
+    // can travel outside the figures' standing bounds at any moment.
+    canvas.style.clipPath = `inset(${available.top}px ${width - available.right}px ${height - available.bottom}px ${available.left}px)`;
+    canvas.dataset.sceneStage = 'visible';
+  }
+
+  setPointerNdc(event) {
+    const box = this.canvas.getBoundingClientRect();
+    if (!box.width || !box.height) return false;
+    this.mouseNdc.set(
+      ((event.clientX - box.left) / box.width) * 2 - 1,
+      -((event.clientY - box.top) / box.height) * 2 + 1,
+    );
+    return true;
   }
 
   update(delta, isRoundActive = false) {
@@ -503,6 +561,7 @@ export class GameClass {
     this._focusCharacterProjection.copy(this._focusCharacterWorld).project(this.camera);
 
     const attentionRadius = 350;
+    const canvasRect = this.canvasDisplaySize;
     let closestDistance = Infinity;
     let hasNearbyFlyer = false;
 
@@ -512,9 +571,9 @@ export class GameClass {
       flyingCharacter.group.getWorldPosition(this._focusFlyWorld);
       this._focusFlyProjection.copy(this._focusFlyWorld).project(this.camera);
       const distanceX = (this._focusFlyProjection.x - this._focusCharacterProjection.x)
-        * window.innerWidth * 0.5;
+        * canvasRect.width * 0.5;
       const distanceY = (this._focusFlyProjection.y - this._focusCharacterProjection.y)
-        * window.innerHeight * 0.5;
+        * canvasRect.height * 0.5;
       const screenDistance = Math.hypot(distanceX, distanceY);
 
       if (screenDistance < attentionRadius && screenDistance < closestDistance) {
@@ -527,9 +586,9 @@ export class GameClass {
     if (hasNearbyFlyer) return this._focusBestFlyWorld;
 
     const mouseDistanceX = (this.mouseNdc.x - this._focusCharacterProjection.x)
-      * window.innerWidth * 0.5;
+      * canvasRect.width * 0.5;
     const mouseDistanceY = (this.mouseNdc.y - this._focusCharacterProjection.y)
-      * window.innerHeight * 0.5;
+      * canvasRect.height * 0.5;
     const mouseDeadZoneRadius = 360;
 
     return Math.hypot(mouseDistanceX, mouseDistanceY) < mouseDeadZoneRadius
@@ -544,10 +603,9 @@ export class GameClass {
       return;
     }
 
-    this.mouseNdc.set(
-      (event.clientX / window.innerWidth) * 2 - 1,
-      -(event.clientY / window.innerHeight) * 2 + 1,
-    );
+    const stage = this.stageRect;
+    if (!stage || event.clientX < stage.left || event.clientX > stage.right
+      || event.clientY < stage.top || event.clientY > stage.bottom || !this.setPointerNdc(event)) return;
     this.camera.updateMatrixWorld();
     this.scene.updateMatrixWorld(true);
     this.raycaster.setFromCamera(this.mouseNdc, this.camera);
@@ -574,11 +632,7 @@ export class GameClass {
   updateMouseLookTarget(event) {
     if (!this.camera) return;
 
-    this.mouseNdc.set(
-      (event.clientX / window.innerWidth) * 2 - 1,
-      -(event.clientY / window.innerHeight) * 2 + 1,
-    );
-
+    if (!this.setPointerNdc(event)) return;
     this.raycaster.setFromCamera(this.mouseNdc, this.camera);
     this.raycaster.ray.intersectPlane(this.mouseLookPlane, this.mouseWorldPosition);
   }
