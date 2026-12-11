@@ -5565,11 +5565,6 @@ html[lang="ru"] .main_screen .logo-duck {
     pointer-events: none;
 }
 
-/* Leave the settings controls on a clean panel; the stars stay in the sky. */
-.settings_screen .panel-shell::after {
-    content: none;
-}
-
 /* Game-show header and controls for the category catalogue. */
 .categories_screen .panel-shell {
     gap: 22px;
