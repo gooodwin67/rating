@@ -1100,6 +1100,10 @@ export class AppController {
   renderCurrentRound() {
     if (!this.currentSession) return;
 
+    document.getElementById('choice_screen')?.classList.toggle(
+      'is-tutorial',
+      Boolean(this.currentSession.isTutorial),
+    );
     const pair = this.currentSession.pairs[this.currentSession.currentRoundIndex];
     if (!pair) return;
 

@@ -1481,7 +1481,8 @@ select {
     }
 
     .category-statistics-table-wrap {
-        overscroll-behavior: none;
+        overscroll-behavior-x: contain;
+        overscroll-behavior-y: auto;
         overflow-x: auto;
         border-radius: 18px;
     }
@@ -5189,6 +5190,10 @@ html[lang="ru"] .main_screen .logo-duck {
     grid-template-columns: 112px minmax(0, 1fr) 112px;
     align-items: start;
     gap: 12px;
+}
+
+.choice_screen.is-tutorial .choice-topbar>.back-button {
+    visibility: hidden;
 }
 
 .choice_screen .choice-topbar>.small-pill {
